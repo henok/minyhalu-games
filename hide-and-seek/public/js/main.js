@@ -41,8 +41,11 @@ let pendingRound = null; // joined a running game: {phase, endsAt, ammo} until "
 let ammoMeshes = []; // pickup boxes currently on the map
 let camoOpen = false; // palette deliberately open: mouse freed, no click-to-play overlay
 let myAvatar = null;
-let heading = 0;               // which way the player faces (arrow keys turn this)
-let camYaw = 0, pitch = -0.2;  // mouse orbits the camera only
+let heading = 0;               // which way the character faces (follows the run direction)
+let camYaw = 0, pitch = -0.2;  // mouse orbits the camera; WASD is camera-relative
+let camDist = 5, camDistCur = 5; // scroll wheel zooms
+let velX = 0, velZ = 0;        // smoothed planar velocity (no jerky starts/stops)
+let lastGroundedAt = 0, jumpBufferedAt = -1e9; // coyote time + jump buffering
 let avatarYaw = 0;             // smoothed visual facing
 const camPos = new THREE.Vector3(), camLook = new THREE.Vector3();
 let camInit = false;
@@ -760,6 +763,8 @@ function startRound(ends, ammoList = []) {
   me.vel.set(0, 0, 0);
   heading = camYaw = avatarYaw = Math.atan2(-me.pos.x, -me.pos.z); // face the middle
   camInit = false;
+  velX = velZ = 0;
+  camDistCur = camDist;
 
   // everyone else
   remotes.clear();
@@ -1049,7 +1054,7 @@ addEventListener('keydown', (e) => {
   keys[e.code] = true;
   if (e.code === 'KeyM' && !e.repeat && e.target.tagName !== 'INPUT') toggleMusic();
   if (phase !== 'hide' && phase !== 'seek') return;
-  if (e.code === 'ArrowDown' && !e.repeat) heading += Math.PI; // spin around, run toward the camera
+  if (e.code === 'Space' && !e.repeat) jumpBufferedAt = performance.now(); // buffered jump
   if (e.code === 'KeyG' && !e.repeat && myAvatar) {
     me.pose = me.pose === 'dance' ? 'stand' : 'dance';         // 🕺 dance break!
     myAvatar.setPose(me.pose);
@@ -1092,6 +1097,12 @@ addEventListener('mousemove', (e) => {
   pitch -= e.movementY * 0.0024;
   pitch = Math.max(-1.1, Math.min(0.65, pitch));
 });
+addEventListener('wheel', (e) => {
+  // scroll to zoom the camera, Roblox-style
+  if (phase === 'hide' || phase === 'seek' || phase === 'over') {
+    camDist = Math.max(2.2, Math.min(9, camDist + Math.sign(e.deltaY) * 0.6));
+  }
+}, { passive: true });
 addEventListener('mousedown', (e) => {
   // right-click: hiders open the camouflage palette (mouse is freed to click it)
   if (e.button === 2 && (phase === 'hide' || phase === 'seek') && me.role === 'hider' && !me.caught) {
@@ -1230,41 +1241,58 @@ function updateLocal(dt) {
   const base = me.role === 'hider' ? HIDER_SPEED : SEEKER_SPEED;
   const speed = base * (POSE_SPEED[me.pose] || 1) * (me.caught ? 1.1 : 1) * (me.disguise ? 0.45 : 1);
 
-  // arrow keys pivot the player; the mouse only moves the camera
-  if (!frozen) {
-    const TURN = 2.8;
-    if (keys.ArrowLeft) heading += TURN * dt;
-    if (keys.ArrowRight) heading -= TURN * dt;
-  }
+  // --- Roblox/bloxd-style controls: WASD is CAMERA-relative ("run that way
+  // on the screen"), and the character auto-turns to face where it's running ---
   let fwd = 0, strafe = 0;
   if (!frozen) {
-    if (keys.KeyW || keys.ArrowUp || keys.ArrowDown) fwd += 1; // ArrowDown already spun us around
-    if (keys.KeyS) fwd -= 0.55;                                // gentle backpedal
+    if (keys.KeyW || keys.ArrowUp) fwd += 1;
+    if (keys.KeyS || keys.ArrowDown) fwd -= 1;  // run toward the camera (auto-turnaround)
     if (keys.KeyA) strafe -= 1;
     if (keys.KeyD) strafe += 1;
+    const ORBIT = 2.6;                           // ←/→ nudge the camera, Roblox-style
+    if (keys.ArrowLeft) camYaw += ORBIT * dt;
+    if (keys.ArrowRight) camYaw -= ORBIT * dt;
   }
-  if ((fwd || strafe) && me.pose === 'dance') { me.pose = 'stand'; myAvatar.setPose('stand'); }
+  const moving = fwd !== 0 || strafe !== 0;
+  if (moving && me.pose === 'dance') { me.pose = 'stand'; myAvatar.setPose('stand'); }
+  // screen direction -> world direction, through the camera's yaw
   const len = Math.hypot(fwd, strafe) || 1;
-  const sinH = Math.sin(heading), cosH = Math.cos(heading);
-  // player-relative: forward is (-sin, -cos), right is (cos, -sin)
-  const vx = ((strafe * cosH - fwd * sinH) / len) * speed;
-  const vz = ((-fwd * cosH - strafe * sinH) / len) * speed;
+  const mx = (strafe * Math.cos(camYaw) - fwd * Math.sin(camYaw)) / len;
+  const mz = (-fwd * Math.cos(camYaw) - strafe * Math.sin(camYaw)) / len;
+  // smooth acceleration: quick ramp up, slightly quicker stop
+  const accelK = Math.min(1, dt * (moving ? 14 : 18));
+  velX += ((moving ? mx * speed : 0) - velX) * accelK;
+  velZ += ((moving ? mz * speed : 0) - velZ) * accelK;
 
   // horizontal, one axis at a time so you slide along walls
-  let nx = me.pos.x + vx * dt;
-  if (!blockedAt(nx, me.pos.z, me.pos.y)) me.pos.x = nx;
-  let nz = me.pos.z + vz * dt;
-  if (!blockedAt(me.pos.x, nz, me.pos.y)) me.pos.z = nz;
+  let nx = me.pos.x + velX * dt;
+  if (!blockedAt(nx, me.pos.z, me.pos.y)) me.pos.x = nx; else velX = 0;
+  let nz = me.pos.z + velZ * dt;
+  if (!blockedAt(me.pos.x, nz, me.pos.y)) me.pos.z = nz; else velZ = 0;
+
+  // facing: seekers aim with the camera (shift-lock style, crosshair-true);
+  // hiders simply face wherever they're running
+  if (me.role === 'seeker' && !me.caught) heading = camYaw;
+  else if (moving) heading = Math.atan2(-mx, -mz);
 
   // keep inside the fence
   const B = world.bounds - 0.8;
   me.pos.x = Math.max(-B, Math.min(B, me.pos.x));
   me.pos.z = Math.max(-B, Math.min(B, me.pos.z));
 
-  // vertical
+  // vertical — with coyote time (jump just after an edge) and jump
+  // buffering (pressed just before landing), like the games that feel good
   const ground = groundHeightAt(me.pos.x, me.pos.z, me.pos.y);
   me.vel.y += GRAVITY * dt;
-  if (!frozen && keys.Space && me.onGround && me.pose === 'stand') { me.vel.y = JUMP_VEL; me.onGround = false; }
+  const nowMs = performance.now();
+  if (me.onGround) lastGroundedAt = nowMs;
+  const wantJump = keys.Space || nowMs - jumpBufferedAt < 150;
+  if (!frozen && wantJump && me.pose === 'stand' && me.vel.y <= 0 && nowMs - lastGroundedAt < 120) {
+    me.vel.y = JUMP_VEL;
+    me.onGround = false;
+    lastGroundedAt = -1e9;
+    jumpBufferedAt = -1e9;
+  }
   me.pos.y += me.vel.y * dt;
   if (me.pos.y <= ground) { me.pos.y = ground; me.vel.y = 0; me.onGround = true; }
   else me.onGround = false;
@@ -1301,25 +1329,20 @@ function updateLocal(dt) {
     }
   }
 
-  // --- third-person camera: springy follow, shoulder offset, wind sway ---
+  // --- third-person camera: a tight, user-steered orbit (never auto-spins),
+  // with scroll-wheel zoom — the Roblox camera model ---
   const t = performance.now() / 1000;
-  if ((keys.KeyW || keys.ArrowUp) && !frozen) {
-    // running forward: ease the camera back to its spot behind the player
-    let dc = heading - camYaw;
-    while (dc > Math.PI) dc -= Math.PI * 2;
-    while (dc < -Math.PI) dc += Math.PI * 2;
-    camYaw += dc * Math.min(1, dt * 2.5);
-  }
-  const dist = 5.0;
+  camDistCur += (camDist - camDistCur) * Math.min(1, dt * 10);
   const cp = Math.cos(pitch);
   const back = new THREE.Vector3(Math.sin(camYaw) * cp, Math.sin(-pitch), Math.cos(camYaw) * cp);
   const right = new THREE.Vector3(Math.cos(camYaw), 0, -Math.sin(camYaw));
-  // over-the-shoulder framing keeps the crosshair off the back of your head
+  // seekers get over-the-shoulder aim framing; hiders are centered
+  const shoulder = me.role === 'seeker' ? 0.6 : 0;
   let desired = me.pos.clone()
-    .addScaledVector(back, dist)
-    .addScaledVector(right, 0.6)
+    .addScaledVector(back, camDistCur)
+    .addScaledVector(right, shoulder)
     .add(new THREE.Vector3(0, 1.9, 0));
-  const lookTarget = me.pos.clone().addScaledVector(right, 0.6).add(new THREE.Vector3(0, 1.45, 0));
+  const lookTarget = me.pos.clone().addScaledVector(right, shoulder).add(new THREE.Vector3(0, 1.45, 0));
   // indoors (or behind a tree): pull the camera in so walls never hide you
   {
     const camDir = desired.clone().sub(lookTarget);
@@ -1335,11 +1358,13 @@ function updateLocal(dt) {
     }
   }
   if (!camInit) { camPos.copy(desired); camLook.copy(lookTarget); camInit = true; }
-  camPos.lerp(desired, 1 - Math.exp(-dt * 9));
-  camLook.lerp(lookTarget, 1 - Math.exp(-dt * 13));
-  // a breath of wind, plus a gentle bob while running
-  const swayX = Math.sin(t * 0.8) * 0.05 + Math.sin(t * 1.9 + 2) * 0.02;
-  const swayY = Math.sin(t * 1.2 + 1) * 0.04 + me.walkK * Math.abs(Math.sin(me.walkT)) * 0.045;
+  // much stiffer spring than before — the camera tracks tightly, no laggy drift
+  camPos.lerp(desired, 1 - Math.exp(-dt * 18));
+  camLook.lerp(lookTarget, 1 - Math.exp(-dt * 22));
+  // just a whisper of breeze (and almost none for aiming seekers)
+  const swayS = me.role === 'seeker' ? 0.25 : 0.6;
+  const swayX = (Math.sin(t * 0.8) * 0.05 + Math.sin(t * 1.9 + 2) * 0.02) * swayS;
+  const swayY = Math.sin(t * 1.2 + 1) * 0.04 * swayS + me.walkK * Math.abs(Math.sin(me.walkT)) * 0.03;
   camera.position.set(camPos.x + swayX, Math.max(0.35, camPos.y + swayY), camPos.z);
   camera.lookAt(camLook.x + swayX * 0.5, camLook.y + swayY * 0.5, camLook.z);
 }

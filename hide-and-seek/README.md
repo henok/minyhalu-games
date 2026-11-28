@@ -58,12 +58,10 @@ friends. (Or deploy the folder to any Node host like Render or Railway with
 
 | Key | Action |
 |---|---|
-| `W` / `↑` | Run forward |
-| `←` / `→` | Turn left / right |
-| `↓` | Spin around and run toward the camera |
-| `A` / `D` | Sidestep |
-| Mouse | Move the camera (it eases back behind you as you run) |
-| `Space` | Jump (you can climb crates!) |
+| `W A S D` (or arrows) | Run in that direction **on screen** — your character turns to face where they run, like Roblox |
+| Mouse | Steer the camera (seekers aim with it; `←`/`→` also nudge it) |
+| Scroll wheel | Zoom the camera in and out |
+| `Space` | Jump (you can climb crates!) — works a touch early or late, it's forgiving |
 | Left click | Shoot (seekers only) |
 | `1 2 3 4` | Poses (hiders only) |
 | `G` | Dance 🕺 |
